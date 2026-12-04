@@ -15,7 +15,7 @@ public class CreateFindingRequest
     public Guid? CategoryId { get; set; } 
     [Required]
     public string Description { get; set; } = string.Empty;
-    public string ClauseRef { get; set; } = string.Empty;
+    public string? ClauseRef { get; set; }
 }
 
 public class UpdateFindingRequest
@@ -26,7 +26,7 @@ public class UpdateFindingRequest
     public string ReporterName { get; set; } = string.Empty;
     public Guid? ReporterId { get; set; }
     public string Description { get; set; } = string.Empty;
-    public string ClauseRef { get; set; } = string.Empty;
+    public string? ClauseRef { get; set; }
 }
 
 public class FindingResponseDto

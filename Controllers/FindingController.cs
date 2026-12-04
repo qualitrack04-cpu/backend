@@ -185,6 +185,50 @@ public class FindingController(AppDbContext db) : ControllerBase
             categoryId = minorCategory.Id;
         }
 
+        // Resolve ClauseRef from the authoritative ChecklistItem.
+        // Client-provided ClauseRef is ignored when ChecklistItemId exists.
+        string clauseRef;
+
+        if (req.ChecklistItemId.HasValue)
+        {
+            var checklistItem = await db.ChecklistItems
+                .AsNoTracking()
+                .FirstOrDefaultAsync(i => i.Id == req.ChecklistItemId.Value);
+
+            if (checklistItem is null)
+                return BadRequest(new {
+                    message = "Checklist item tidak ditemukan."
+                });
+
+            if (req.SessionId.HasValue)
+            {
+                var session = await db.AuditSessions
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(s => s.Id == req.SessionId.Value);
+
+                if (session is null)
+                    return BadRequest(new {
+                        message = "Audit session tidak ditemukan."
+                    });
+
+                if (session.ChecklistId != checklistItem.ChecklistId)
+                    return BadRequest(new {
+                        message = "Checklist item tidak sesuai dengan audit session."
+                    });
+            }
+
+            clauseRef = checklistItem.ClauseRef.Trim();
+
+            if (string.IsNullOrWhiteSpace(clauseRef))
+                return BadRequest(new {
+                    message = "ClauseRef pada checklist item belum diisi."
+                });
+        }
+        else
+        {
+            clauseRef = req.ClauseRef?.Trim() ?? string.Empty;
+        }
+
         var finding = new Finding
         {
             Id = Guid.NewGuid(),
@@ -196,7 +240,7 @@ public class FindingController(AppDbContext db) : ControllerBase
             ReporterId = reporterId,
             CategoryId = categoryId,
             Description = req.Description,
-            ClauseRef = req.ClauseRef,
+            ClauseRef = clauseRef,
             FoundAt = DateTime.UtcNow,
             Status = FindingStatus.Open
         };
@@ -241,7 +285,12 @@ public class FindingController(AppDbContext db) : ControllerBase
         finding.Title = req.Title;
         finding.Department = req.Department;
         finding.Description = req.Description;
-        finding.ClauseRef = req.ClauseRef;
+        // Preserve historical checklist references.
+        if (!finding.ChecklistItemId.HasValue &&
+            !string.IsNullOrWhiteSpace(req.ClauseRef))
+        {
+            finding.ClauseRef = req.ClauseRef.Trim();
+        }
 
         if (req.CategoryId.HasValue)
         {
