@@ -374,4 +374,145 @@ public class OperationalListTests : BaseIntegrationTest
         Assert.Equal(5, legacy.Total);
         Assert.Contains(old.AuditPlanId, legacy.Ids);
     }
+
+    [Fact]
+    public async Task Audit_MultipleSchedules_PreserveRoleScope()
+    {
+        var now = DateTime.UtcNow;
+
+        var auditorA = new User
+        {
+            Id = Guid.NewGuid(),
+            FullName = "Auditor A",
+            Email = "operational-a@test.com",
+            PasswordHash = "test-only",
+            Role = "AuditorInternal",
+            EmailVerified = true
+        };
+
+        var auditorB = new User
+        {
+            Id = Guid.NewGuid(),
+            FullName = "Auditor B",
+            Email = "operational-b@test.com",
+            PasswordHash = "test-only",
+            Role = "AuditorInternal",
+            EmailVerified = true
+        };
+
+        var plan = new AuditPlan
+        {
+            Id = Guid.NewGuid(),
+            Title = "Multi-schedule fixture",
+            Standard = "ISO",
+            Year = now.Year,
+            Priority = AuditPriority.Common
+        };
+
+        var first = new AuditSchedule
+        {
+            Id = Guid.NewGuid(),
+            AuditPlan = plan,
+            AuditorId = auditorA.Id,
+            AuditorName = auditorA.FullName,
+            Department = "QA",
+            ScheduledDate = now.AddDays(-2)
+        };
+
+        var second = new AuditSchedule
+        {
+            Id = Guid.NewGuid(),
+            AuditPlan = plan,
+            AuditorId = auditorB.Id,
+            AuditorName = auditorB.FullName,
+            Department = "Production",
+            ScheduledDate = now.AddDays(2)
+        };
+
+        var auditee = new User
+        {
+            Id = Guid.NewGuid(),
+            FullName = "Operational Auditee",
+            Email = "operational-auditee@test.com",
+            PasswordHash = "test-only",
+            Role = "Auditee",
+            Status = "Active",
+            EmailVerified = true
+        };
+
+        DbContext.AddRange(
+            auditorA, auditorB, auditee, first, second);
+        await DbContext.SaveChangesAsync();
+
+        const string url =
+            "/api/audit-plans?operational=true&pageNumber=1&pageSize=10";
+
+        async Task CheckSchedules(string token, params Guid[] expected)
+        {
+            AuthenticateAs(token);
+
+            using var response = await Client.GetAsync(url);
+            response.EnsureSuccessStatusCode();
+
+            using var json = JsonDocument.Parse(
+                await response.Content.ReadAsStringAsync());
+
+            var row = json.RootElement.GetProperty("data")
+                .EnumerateArray().Single();
+
+            Assert.Equal(plan.Id, row.GetProperty("id").GetGuid());
+
+            var ids = row.GetProperty("schedules")
+                .EnumerateArray()
+                .Select(x => x.GetProperty("id").GetGuid())
+                .ToArray();
+
+            Assert.Equal(expected, ids);
+            Assert.Equal(expected.Length,
+                row.GetProperty("totalSchedules").GetInt32());
+
+            Assert.Equal("1",
+                response.Headers.GetValues("X-Total-Count").Single());
+        }
+
+        await CheckSchedules(
+            TestAuthHelper.GenerateAdminToken(Factory.TestAdminId),
+            first.Id, second.Id);
+
+        await CheckSchedules(
+            TestAuthHelper.GenerateQualityManagerToken(
+                Factory.TestQualityManagerId),
+            first.Id, second.Id);
+
+        await CheckSchedules(
+            TestAuthHelper.GenerateJwtToken(
+                auditee.Id.ToString(),
+                auditee.Email,
+                auditee.Role),
+            first.Id, second.Id);
+
+        await CheckSchedules(
+            TestAuthHelper.GenerateJwtToken(
+                auditorA.Id.ToString(),
+                auditorA.Email,
+                auditorA.Role),
+            first.Id);
+
+        await CheckSchedules(
+            TestAuthHelper.GenerateJwtToken(
+                auditorB.Id.ToString(),
+                auditorB.Email,
+                auditorB.Role),
+            second.Id);
+
+        var overdue = await ReadList(url + "&filter=overdue", true);
+        Assert.Equal(0, overdue.Total);
+        Assert.Empty(overdue.Ids);
+
+        ClearAuthentication();
+
+        using var unauthorized = await Client.GetAsync(url);
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            unauthorized.StatusCode);
+    }
 }

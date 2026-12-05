@@ -8,6 +8,7 @@ using QualiTrack.DTOs;
 using QualiTrack.Filters;
 using QualiTrack.Helpers;
 using QualiTrack.Models;
+using QualiTrack.Constants;
 
 namespace QualiTrack.Controllers;
 
@@ -48,7 +49,6 @@ public class AuditPlanController : ControllerBase
         }
 
         var now = DateTime.UtcNow;
-        var today = now.Date;
         var cutoff = now.AddHours(-24);
         var normalizedFilter = filter?.Trim().ToLowerInvariant();
 
@@ -57,18 +57,37 @@ public class AuditPlanController : ControllerBase
             if (normalizedFilter is not (null or "" or "all" or "priority" or "overdue"))
                 return BadRequest(new { message = "Filter audit tidak valid." });
 
+            var configuredZone = await _db.SystemConfigs
+                .AsNoTracking()
+                .Where(c => c.Key == "TimeZone")
+                .Select(c => c.Value)
+                .FirstOrDefaultAsync();
+
+            var zoneId = configuredZone != null &&
+                IndonesiaTimeZones.IsValid(configuredZone)
+                ? IndonesiaTimeZones.GetSystemTimeZoneId(configuredZone)
+                : IndonesiaTimeZones.WIB;
+
+            var zone = TimeZoneInfo.FindSystemTimeZoneById(zoneId);
+            var localToday = TimeZoneInfo.ConvertTimeFromUtc(now, zone).Date;
+            var today = TimeZoneInfo.ConvertTimeToUtc(
+                DateTime.SpecifyKind(localToday, DateTimeKind.Unspecified),
+                zone);
+
             var completed = _db.AuditSessions
                 .Where(s => s.Status == AuditSessionStatus.Completed);
 
             var visibleSchedules = _db.AuditSchedules
                 .Where(s => !currentUserId.HasValue ||
                     s.AuditorId == currentUserId)
-                .Where(s => !completed.Any(a =>
-                    a.ScheduleId == s.Id) ||
+                .Where(s =>
+                    !completed.Any(a =>
+                        a.ScheduleId == s.Id &&
+                        a.CompletedAt.HasValue) ||
                     completed.Any(a =>
                         a.ScheduleId == s.Id &&
-                        (!a.CompletedAt.HasValue ||
-                         a.CompletedAt.Value >= cutoff)));
+                        a.CompletedAt.HasValue &&
+                        a.CompletedAt.Value >= cutoff));
 
             var pendingSchedules = visibleSchedules
                 .Where(s => !completed.Any(a =>
@@ -101,7 +120,17 @@ public class AuditPlanController : ControllerBase
                     .Where(s => s.AuditPlanId == p.Id)
                     .Select(s => (DateTime?)s.ScheduledDate)
                     .Min())
-                .ThenByDescending(p => p.CreatedAt)
+                .ThenBy(p => pendingSchedules.Any(s =>
+                    s.AuditPlanId == p.Id)
+                    ? (DateTime?)null
+                    : visibleSchedules
+                        .Where(s => s.AuditPlanId == p.Id)
+                        .Select(s => completed
+                            .Where(a => a.ScheduleId == s.Id)
+                            .Max(a => a.CompletedAt) ??
+                            s.ScheduledDate)
+                        .Min())
+                .ThenBy(p => p.Title)
                 .ThenBy(p => p.Id);
         }
 
@@ -129,7 +158,9 @@ public class AuditPlanController : ControllerBase
                         !finishedAt.HasValue ||
                         finishedAt.Value >= cutoff)
                     .OrderBy(s => completedTimes.ContainsKey(s.Id))
-                    .ThenBy(s => s.ScheduledDate)
+                    .ThenBy(s =>
+                        completedTimes.GetValueOrDefault(s.Id) ??
+                        s.ScheduledDate)
                     .ThenBy(s => s.Id)
                     .ToList();
             }
