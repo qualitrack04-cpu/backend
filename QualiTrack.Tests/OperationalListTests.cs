@@ -254,6 +254,46 @@ public class OperationalListTests : BaseIntegrationTest
         Assert.Equal(5, legacyFindings.Total);
         Assert.Contains(old.FindingId, legacyFindings.Ids);
 
+        var auditee = new User
+        {
+            Id = Guid.NewGuid(),
+            FullName = "CAPA PIC fixture",
+            Email = "capa-pic@test.com",
+            PasswordHash = "test-only",
+            Role = "Auditee",
+            Status = "Active",
+            EmailVerified = true
+        };
+
+        DbContext.Users.Add(auditee);
+        overdue.PicId = auditee.Id;
+        recent.PicId = auditee.Id;
+        old.PicId = auditee.Id;
+        await DbContext.SaveChangesAsync();
+
+        AuthenticateAs(TestAuthHelper.GenerateJwtToken(
+            auditee.Id.ToString(), auditee.Email, auditee.Role));
+
+        var ownPage1 = await ReadList(
+            "/api/capas?operational=true&pageNumber=1&pageSize=1");
+
+        var ownPage2 = await ReadList(
+            "/api/capas?operational=true&pageNumber=2&pageSize=1");
+
+        Assert.Equal(2, ownPage1.Total);
+        Assert.Equal(2, ownPage2.Total);
+        Assert.Equal(new[] { overdue.Id }, ownPage1.Ids);
+        Assert.Equal(new[] { recent.Id }, ownPage2.Ids);
+
+        var ownHistory = await ReadList(
+            "/api/capas?pageNumber=1&pageSize=10");
+
+        Assert.Equal(3, ownHistory.Total);
+        Assert.Contains(old.Id, ownHistory.Ids);
+        Assert.DoesNotContain(upcoming.Id, ownHistory.Ids);
+
+        Login();
+
         // Operational filtering must not delete records.
         Assert.Equal(5, await DbContext.CAPAs.CountAsync());
         Assert.Equal(5, await DbContext.Findings.CountAsync());
@@ -373,6 +413,30 @@ public class OperationalListTests : BaseIntegrationTest
 
         Assert.Equal(5, legacy.Total);
         Assert.Contains(old.AuditPlanId, legacy.Ids);
+
+        var newestCompletion = MakeSchedule(
+            "Newest completion", -10, AuditPriority.Common);
+
+        DbContext.AuditSchedules.Add(newestCompletion);
+        DbContext.AuditSessions.Add(new AuditSession
+        {
+            Id = Guid.NewGuid(),
+            Schedule = newestCompletion,
+            Checklist = checklist,
+            Status = AuditSessionStatus.Completed,
+            CompletedAt = now.AddHours(-1)
+        });
+
+        await DbContext.SaveChangesAsync();
+
+        var completedOrder = await ReadList(
+            "/api/audit-plans?operational=true&pageNumber=2&pageSize=3",
+            true);
+
+        Assert.Equal(5, completedOrder.Total);
+        Assert.Equal(
+            new[] { recent.AuditPlanId, newestCompletion.AuditPlanId },
+            completedOrder.Ids);
     }
 
     [Fact]
@@ -514,5 +578,105 @@ public class OperationalListTests : BaseIntegrationTest
         using var unauthorized = await Client.GetAsync(url);
         Assert.Equal(HttpStatusCode.Unauthorized,
             unauthorized.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("WIB", "Asia/Jakarta")]
+    [InlineData("WITA", "Asia/Makassar")]
+    [InlineData("WIT", "Asia/Jayapura")]
+    public async Task Audit_OverdueUsesConfiguredTimezone(
+        string configuredZone, string zoneId)
+    {
+        Login();
+
+        var config = await DbContext.SystemConfigs
+            .SingleOrDefaultAsync(c => c.Key == "TimeZone");
+
+        if (config == null)
+        {
+            config = new SystemConfig
+            {
+                Id = Guid.NewGuid(),
+                Key = "TimeZone"
+            };
+
+            DbContext.SystemConfigs.Add(config);
+        }
+
+        config.Value = configuredZone;
+        config.UpdateAt = DateTime.UtcNow;
+
+        var now = DateTime.UtcNow;
+        var zone = TimeZoneInfo.FindSystemTimeZoneById(zoneId);
+
+        var localDate = TimeZoneInfo
+            .ConvertTimeFromUtc(now, zone).Date;
+
+        var midnight = TimeZoneInfo.ConvertTimeToUtc(
+            DateTime.SpecifyKind(
+                localDate, DateTimeKind.Unspecified),
+            zone);
+
+        AuditSchedule MakeSchedule(string title, DateTime scheduledAt)
+        {
+            return new AuditSchedule
+            {
+                Id = Guid.NewGuid(),
+                AuditPlan = new AuditPlan
+                {
+                    Id = Guid.NewGuid(),
+                    Title = title,
+                    Standard = "ISO",
+                    Year = localDate.Year,
+                    Priority = AuditPriority.Common
+                },
+                ScheduledDate = scheduledAt,
+                Department = "QA",
+                AuditorName = "Timezone fixture"
+            };
+        }
+
+        var beforeMidnight = MakeSchedule(
+            "Before local midnight", midnight.AddMinutes(-1));
+
+        var atMidnight = MakeSchedule(
+            "At local midnight", midnight);
+
+        var afterMidnight = MakeSchedule(
+            "After local midnight", midnight.AddMinutes(1));
+
+        DbContext.AuditSchedules.AddRange(
+            beforeMidnight, atMidnight, afterMidnight);
+
+        await DbContext.SaveChangesAsync();
+
+        var overdue = await ReadList(
+            "/api/audit-plans?operational=true&filter=overdue"
+            + "&pageNumber=1&pageSize=10", true);
+
+        Assert.Equal(1, overdue.Total);
+        Assert.Equal(
+            new[] { beforeMidnight.AuditPlanId },
+            overdue.Ids);
+
+        var all = await ReadList(
+            "/api/audit-plans?operational=true&filter=all"
+            + "&pageNumber=1&pageSize=10", true);
+
+        Assert.Equal(3, all.Total);
+
+        Assert.Equal(
+            new[]
+            {
+                beforeMidnight.AuditPlanId,
+                atMidnight.AuditPlanId,
+                afterMidnight.AuditPlanId
+            },
+            all.Ids);
+
+        var legacy = await ReadList(
+            "/api/audit-plans?pageNumber=1&pageSize=10", true);
+
+        Assert.Equal(3, legacy.Total);
     }
 }
