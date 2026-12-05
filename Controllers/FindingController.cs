@@ -25,7 +25,8 @@ public class FindingController(AppDbContext db) : ControllerBase
         [FromQuery] DateTime? from,
         [FromQuery] DateTime? to,
         [FromQuery, System.ComponentModel.DataAnnotations.Range(1, 1000000)] int? pageNumber = null,
-        [FromQuery, System.ComponentModel.DataAnnotations.Range(1, 100)] int? pageSize = null)
+        [FromQuery, System.ComponentModel.DataAnnotations.Range(1, 100)] int? pageSize = null,
+        [FromQuery] bool operational = false)
     {
         // Terima nilai enum ("Open", "InProgress", "Closed") sekaligus alias yang
         // lebih ramah klien ("In Progress", "in_progress", "open").
@@ -44,13 +45,47 @@ public class FindingController(AppDbContext db) : ControllerBase
         if (from.HasValue) query = query.Where(f => f.FoundAt >= from.Value);
         if (to.HasValue) query = query.Where(f => f.FoundAt <= to.Value);
 
-        var pagedFindings = await query
-            .OrderByDescending(f => f.FoundAt)
-            .ThenBy(f => f.Id)
+        if (operational)
+        {
+            var cutoff = DateTime.UtcNow.AddHours(-24);
+
+            query = query
+                .Include(f => f.Capa)
+                    .ThenInclude(c => c!.Status)
+                .Where(f =>
+                    f.Capa == null ||
+                    f.Capa.Status == null ||
+                    !f.Capa.Status.IsTerminal ||
+                    !f.Capa.ClosedAt.HasValue ||
+                    f.Capa.ClosedAt.Value >= cutoff);
+        }
+
+        var orderedQuery = operational
+            ? query.OrderBy(f => f.Category == null
+                    ? int.MaxValue
+                    : f.Category.Severity)
+                .ThenByDescending(f => f.FoundAt)
+                .ThenBy(f => f.Id)
+            : query.OrderByDescending(f => f.FoundAt)
+                .ThenBy(f => f.Id);
+
+        var pagedFindings = await orderedQuery
             .ToPagedResultAsync(pageNumber, pageSize);
 
         Response.SetPaginationHeaders(pagedFindings, pageNumber, pageSize);
-        return Ok(pagedFindings.Data.Select(MapToResponseDto).ToList());
+        return Ok(pagedFindings.Data.Select(f =>
+        {
+            var dto = MapToResponseDto(f);
+
+            if (operational)
+            {
+                dto.CapaStatus = f.Capa?.Status?.Name;
+                dto.CapaClosedAt = f.Capa?.ClosedAt;
+                dto.IsCapaClosed = f.Capa?.Status?.IsTerminal == true;
+            }
+
+            return dto;
+        }).ToList());
     }
 
     [HttpGet("{id}")]

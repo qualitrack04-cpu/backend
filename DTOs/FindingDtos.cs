@@ -46,4 +46,16 @@ public class FindingResponseDto
     // Contoh: "21 August 2026" (WIB). ISO FoundAt tetap dikirim untuk kebutuhan sorting/filter.
     public string? FoundAtFormatted { get; set; }
     public FindingStatus Status { get; set; }
+
+    [System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? CapaStatus { get; set; }
+
+    [System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public DateTime? CapaClosedAt { get; set; }
+
+    [System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public bool? IsCapaClosed { get; set; }
 }
