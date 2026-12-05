@@ -8,6 +8,7 @@ using QualiTrack.DTOs;
 using QualiTrack.Filters;
 using QualiTrack.Helpers;
 using QualiTrack.Models;
+using QualiTrack.Constants;
 
 namespace QualiTrack.Controllers;
 
@@ -28,7 +29,9 @@ public class AuditPlanController : ControllerBase
     [Authorize(Roles = "Admin,QualityManager,AuditorInternal,Auditee")]
     public async Task<IActionResult> GetAll(
         [FromQuery, System.ComponentModel.DataAnnotations.Range(1, 1000000)] int? pageNumber = null,
-        [FromQuery, System.ComponentModel.DataAnnotations.Range(1, 100)] int? pageSize = null)
+        [FromQuery, System.ComponentModel.DataAnnotations.Range(1, 100)] int? pageSize = null,
+        [FromQuery] bool operational = false,
+        [FromQuery] string? filter = null)
     {
         var plansQuery = _db.AuditPlans
             .AsNoTracking()
@@ -43,6 +46,92 @@ public class AuditPlanController : ControllerBase
         {
             currentUserId = Guid.Parse(User.FindFirst(ClaimTypes.NameIdentifier)!.Value);
             plansQuery = plansQuery.Where(p => p.Schedules.Any(s => s.AuditorId == currentUserId));
+        }
+
+        var now = DateTime.UtcNow;
+        var cutoff = now.AddHours(-24);
+        var normalizedFilter = filter?.Trim().ToLowerInvariant();
+
+        if (operational)
+        {
+            if (normalizedFilter is not (null or "" or "all" or "priority" or "overdue"))
+                return BadRequest(new { message = "Filter audit tidak valid." });
+
+            var configuredZone = await _db.SystemConfigs
+                .AsNoTracking()
+                .Where(c => c.Key == "TimeZone")
+                .Select(c => c.Value)
+                .FirstOrDefaultAsync();
+
+            var zoneId = configuredZone != null &&
+                IndonesiaTimeZones.IsValid(configuredZone)
+                ? IndonesiaTimeZones.GetSystemTimeZoneId(configuredZone)
+                : IndonesiaTimeZones.WIB;
+
+            var zone = TimeZoneInfo.FindSystemTimeZoneById(zoneId);
+            var localToday = TimeZoneInfo.ConvertTimeFromUtc(now, zone).Date;
+            var today = TimeZoneInfo.ConvertTimeToUtc(
+                DateTime.SpecifyKind(localToday, DateTimeKind.Unspecified),
+                zone);
+
+            var completed = _db.AuditSessions
+                .Where(s => s.Status == AuditSessionStatus.Completed);
+
+            var visibleSchedules = _db.AuditSchedules
+                .Where(s => !currentUserId.HasValue ||
+                    s.AuditorId == currentUserId)
+                .Where(s =>
+                    !completed.Any(a =>
+                        a.ScheduleId == s.Id &&
+                        a.CompletedAt.HasValue) ||
+                    completed.Any(a =>
+                        a.ScheduleId == s.Id &&
+                        a.CompletedAt.HasValue &&
+                        a.CompletedAt.Value >= cutoff));
+
+            var pendingSchedules = visibleSchedules
+                .Where(s => !completed.Any(a =>
+                    a.ScheduleId == s.Id));
+
+            var overdueSchedules = pendingSchedules
+                .Where(s => s.ScheduledDate < today);
+
+            plansQuery = plansQuery.Where(p =>
+                visibleSchedules.Any(s => s.AuditPlanId == p.Id));
+
+            if (normalizedFilter == "priority")
+            {
+                plansQuery = plansQuery.Where(p =>
+                    p.Priority == AuditPriority.Priority ||
+                    overdueSchedules.Any(s => s.AuditPlanId == p.Id));
+            }
+            else if (normalizedFilter == "overdue")
+            {
+                plansQuery = plansQuery.Where(p =>
+                    overdueSchedules.Any(s => s.AuditPlanId == p.Id));
+            }
+
+            plansQuery = plansQuery
+                .OrderByDescending(p => pendingSchedules.Any(s =>
+                    s.AuditPlanId == p.Id))
+                .ThenByDescending(p => overdueSchedules.Any(s =>
+                    s.AuditPlanId == p.Id))
+                .ThenBy(p => pendingSchedules
+                    .Where(s => s.AuditPlanId == p.Id)
+                    .Select(s => (DateTime?)s.ScheduledDate)
+                    .Min())
+                .ThenBy(p => pendingSchedules.Any(s =>
+                    s.AuditPlanId == p.Id)
+                    ? (DateTime?)null
+                    : visibleSchedules
+                        .Where(s => s.AuditPlanId == p.Id)
+                        .Select(s => completed
+                            .Where(a => a.ScheduleId == s.Id)
+                            .Max(a => a.CompletedAt) ??
+                            s.ScheduledDate)
+                        .Min())
+                .ThenBy(p => p.Title)
+                .ThenBy(p => p.Id);
         }
 
         var pagedPlans = await plansQuery.ToPagedResultAsync(pageNumber, pageSize);
@@ -60,6 +149,21 @@ public class AuditPlanController : ControllerBase
             var schedules = currentUserId.HasValue
                 ? plan.Schedules.Where(s => s.AuditorId == currentUserId).ToList()
                 : plan.Schedules.ToList();
+
+            if (operational)
+            {
+                schedules = schedules
+                    .Where(s =>
+                        !completedTimes.TryGetValue(s.Id, out var finishedAt) ||
+                        !finishedAt.HasValue ||
+                        finishedAt.Value >= cutoff)
+                    .OrderBy(s => completedTimes.ContainsKey(s.Id))
+                    .ThenBy(s =>
+                        completedTimes.GetValueOrDefault(s.Id) ??
+                        s.ScheduledDate)
+                    .ThenBy(s => s.Id)
+                    .ToList();
+            }
 
             return new AuditPlanResponseDto
             {

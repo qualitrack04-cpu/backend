@@ -22,7 +22,8 @@ public class CapaController(AppDbContext db) : ControllerBase
     public async Task<IActionResult> GetAll(
         [FromQuery] string? statusName,
         [FromQuery, System.ComponentModel.DataAnnotations.Range(1, 1000000)] int? pageNumber = null,
-        [FromQuery, System.ComponentModel.DataAnnotations.Range(1, 100)] int? pageSize = null)
+        [FromQuery, System.ComponentModel.DataAnnotations.Range(1, 100)] int? pageSize = null,
+        [FromQuery] bool operational = false)
     {
         var query = db.CAPAs.AsQueryable();
 
@@ -35,8 +36,24 @@ public class CapaController(AppDbContext db) : ControllerBase
             query = query.Where(c => c.PicId == userId);
         }
 
-        var pagedResult = await query
-            .OrderBy(c => c.Id)
+        if (operational)
+        {
+            var cutoff = DateTime.UtcNow.AddHours(-24);
+
+            query = query.Where(c =>
+                c.Status == null ||
+                !c.Status.IsTerminal ||
+                !c.ClosedAt.HasValue ||
+                c.ClosedAt.Value >= cutoff);
+        }
+
+        var orderedQuery = operational
+            ? query.OrderBy(c => c.Status != null && c.Status.IsTerminal)
+                .ThenBy(c => c.Deadline)
+                .ThenBy(c => c.Id)
+            : query.OrderBy(c => c.Id);
+
+        var pagedResult = await orderedQuery
             .AsSplitQuery()
             .Select(c => new CAPAResponseDto
             {
