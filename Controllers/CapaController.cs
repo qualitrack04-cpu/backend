@@ -43,8 +43,7 @@ public class CapaController(AppDbContext db) : ControllerBase
             query = query.Where(c =>
                 c.Status == null ||
                 !c.Status.IsTerminal ||
-                !c.ClosedAt.HasValue ||
-                c.ClosedAt.Value >= cutoff);
+                (c.ClosedAt.HasValue && c.ClosedAt.Value >= cutoff));
         }
 
         var orderedQuery = operational
@@ -312,6 +311,19 @@ public class CapaController(AppDbContext db) : ControllerBase
 
         if (User.IsInRole("Auditee") && newStatus.IsTerminal)
             return BadRequest(new { message = "Auditee tidak dapat mengubah status ke terminal. Gunakan CloseOut untuk menutup CAPA." });
+
+        if (newStatus.IsTerminal)
+        {
+            if (capa.Status?.IsTerminal != true ||
+                !capa.ClosedAt.HasValue)
+            {
+                capa.ClosedAt = DateTime.UtcNow;
+            }
+        }
+        else
+        {
+            capa.ClosedAt = null;
+        }
 
         capa.StatusId = statusId;
         await db.SaveChangesAsync();

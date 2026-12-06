@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using QualiTrack.Models;
@@ -203,28 +204,31 @@ public class OperationalListTests : BaseIntegrationTest
         var page2 = await ReadList(
             "/api/capas?operational=true&pageNumber=2&pageSize=2");
 
-        Assert.Equal(4, page1.Total);
-        Assert.Equal(4, page2.Total);
+        Assert.Equal(3, page1.Total);
+        Assert.Equal(3, page2.Total);
 
         Assert.Equal(
             new[] { overdue.Id, upcoming.Id }, page1.Ids);
 
         Assert.Equal(
-            new[] { recent.Id, missingTimestamp.Id }, page2.Ids);
+            new[] { recent.Id }, page2.Ids);
 
         var legacy = await ReadList(
             "/api/capas?pageNumber=1&pageSize=10");
 
         Assert.Equal(5, legacy.Total);
         Assert.Contains(old.Id, legacy.Ids);
+        Assert.Contains(missingTimestamp.Id, legacy.Ids);
+        Assert.DoesNotContain(missingTimestamp.Id, page1.Ids);
+        Assert.DoesNotContain(missingTimestamp.Id, page2.Ids);
 
         var findings = await ReadList(
             "/api/findings?operational=true&pageNumber=1&pageSize=10");
 
-        Assert.Equal(4, findings.Total);
+        Assert.Equal(3, findings.Total);
         Assert.DoesNotContain(old.FindingId, findings.Ids);
         Assert.Contains(recent.FindingId, findings.Ids);
-        Assert.Contains(missingTimestamp.FindingId, findings.Ids);
+        Assert.DoesNotContain(missingTimestamp.FindingId, findings.Ids);
 
         using var response = await Client.GetAsync(
             "/api/findings?operational=true&pageNumber=1&pageSize=10");
@@ -253,6 +257,8 @@ public class OperationalListTests : BaseIntegrationTest
 
         Assert.Equal(5, legacyFindings.Total);
         Assert.Contains(old.FindingId, legacyFindings.Ids);
+        Assert.Contains(
+            missingTimestamp.FindingId, legacyFindings.Ids);
 
         var auditee = new User
         {
@@ -297,6 +303,132 @@ public class OperationalListTests : BaseIntegrationTest
         // Operational filtering must not delete records.
         Assert.Equal(5, await DbContext.CAPAs.CountAsync());
         Assert.Equal(5, await DbContext.Findings.CountAsync());
+    }
+
+    [Fact]
+    public async Task Capa_StatusTransition_TracksClosedAt()
+    {
+        Login();
+
+        var now = DateTime.UtcNow;
+        var category = await DbContext.FindingCategories.FirstAsync();
+
+        var maxOrder = await DbContext.CapaStatuses
+            .MaxAsync(c => (int?)c.OrderIndex) ?? 0;
+
+        var active = new CapaStatus
+        {
+            Id = Guid.NewGuid(),
+            Name = "Lifecycle active fixture",
+            OrderIndex = maxOrder + 1,
+            IsActive = true,
+            IsTerminal = false
+        };
+
+        var terminal = new CapaStatus
+        {
+            Id = Guid.NewGuid(),
+            Name = "Lifecycle terminal fixture",
+            OrderIndex = maxOrder + 2,
+            IsActive = true,
+            IsTerminal = true
+        };
+
+        var capa = new CAPA
+        {
+            Id = Guid.NewGuid(),
+            Finding = new Finding
+            {
+                Id = Guid.NewGuid(),
+                Title = "CAPA lifecycle fixture",
+                Category = category,
+                FoundAt = now
+            },
+            Status = active,
+            PicId = Factory.TestAdminId,
+            Deadline = DateOnly.FromDateTime(now.AddDays(2))
+        };
+
+        DbContext.CapaStatuses.AddRange(active, terminal);
+        DbContext.CAPAs.Add(capa);
+        await DbContext.SaveChangesAsync();
+
+        var url = $"/api/capas/{capa.Id}/status";
+
+        async Task ChangeStatus(Guid statusId)
+        {
+            using var response =
+                await Client.PatchAsJsonAsync(url, statusId);
+
+            Assert.True(
+                response.IsSuccessStatusCode,
+                await response.Content.ReadAsStringAsync());
+
+            await DbContext.Entry(capa).ReloadAsync();
+
+            Assert.Equal(statusId, capa.StatusId);
+        }
+
+        // Closing records the actual closure time.
+        var beforeClose = DateTime.UtcNow;
+
+        await ChangeStatus(terminal.Id);
+
+        Assert.NotNull(capa.ClosedAt);
+        Assert.InRange(
+            capa.ClosedAt!.Value,
+            beforeClose.AddSeconds(-1),
+            DateTime.UtcNow.AddSeconds(1));
+
+        var firstClosedAt = capa.ClosedAt.Value;
+
+        // Repeated terminal updates preserve closure time.
+        await ChangeStatus(terminal.Id);
+        Assert.Equal(firstClosedAt, capa.ClosedAt);
+
+        var recent = await ReadList(
+            "/api/capas?operational=true&pageNumber=1&pageSize=10");
+
+        Assert.Contains(capa.Id, recent.Ids);
+
+        // Simulate closure more than 24 hours ago.
+        var expired = now.AddHours(-25);
+
+        capa.ClosedAt = expired;
+        await DbContext.SaveChangesAsync();
+        await DbContext.Entry(capa).ReloadAsync();
+
+        var expiredClosedAt = capa.ClosedAt;
+
+        await ChangeStatus(terminal.Id);
+        Assert.Equal(expiredClosedAt, capa.ClosedAt);
+
+        var operational = await ReadList(
+            "/api/capas?operational=true&pageNumber=1&pageSize=10");
+
+        Assert.DoesNotContain(capa.Id, operational.Ids);
+
+        var history = await ReadList(
+            "/api/capas?pageNumber=1&pageSize=10");
+
+        Assert.Contains(capa.Id, history.Ids);
+
+        // Reopening clears the old closure timestamp.
+        await ChangeStatus(active.Id);
+        Assert.Null(capa.ClosedAt);
+
+        var reopened = await ReadList(
+            "/api/capas?operational=true&pageNumber=1&pageSize=10");
+
+        Assert.Contains(capa.Id, reopened.Ids);
+
+        // Closing again starts a new retention period.
+        await ChangeStatus(terminal.Id);
+
+        Assert.NotNull(capa.ClosedAt);
+        Assert.True(capa.ClosedAt!.Value > expired);
+
+        Assert.Equal(1, await DbContext.CAPAs.CountAsync());
     }
 
     [Fact]

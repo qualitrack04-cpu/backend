@@ -56,8 +56,7 @@ public class FindingController(AppDbContext db) : ControllerBase
                     f.Capa == null ||
                     f.Capa.Status == null ||
                     !f.Capa.Status.IsTerminal ||
-                    !f.Capa.ClosedAt.HasValue ||
-                    f.Capa.ClosedAt.Value >= cutoff);
+                    (f.Capa.ClosedAt.HasValue && f.Capa.ClosedAt.Value >= cutoff));
         }
 
         var orderedQuery = operational
