@@ -49,6 +49,8 @@ public class PdfController(AppDbContext db, PdfReportService pdfService, IStorag
     private async Task<byte[]?> BuildAuditReport(Guid sessionId)
     {
         var session = await db.AuditSessions
+            .AsNoTracking()
+            .AsSplitQuery()
             .Include(s => s.Schedule)
                 .ThenInclude(s => s.AuditPlan)
             .Include(s => s.Schedule)
@@ -56,6 +58,11 @@ public class PdfController(AppDbContext db, PdfReportService pdfService, IStorag
             .Include(s => s.Findings)
                 .ThenInclude(f => f.Capa)
                     .ThenInclude(c => c!.Pic)
+            .Include(s => s.Findings)
+                .ThenInclude(f => f.Category)
+            .Include(s => s.Findings)
+                .ThenInclude(f => f.Capa)
+                    .ThenInclude(c => c!.Status)
             .Include(s => s.Findings)
                 .ThenInclude(f => f.Evidences)
             .Include(s => s.Responses)

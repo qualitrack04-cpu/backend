@@ -252,6 +252,139 @@ public class AuditBatchAuthorizationTests : BaseIntegrationTest
             fixture.SessionId, fixture.OldResponseId);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Batch_UnchangedAnswer_PreservesEvidence(
+        bool changeNotes)
+    {
+        var fixture = await SeedAudit();
+
+        var evidence = new EvidenceFile
+        {
+            Id = Guid.NewGuid(),
+            AuditResponseId = fixture.OldResponseId,
+            FileName = "audit-evidence.png",
+            StoragePath = "uploads/audit-evidence.png",
+            ContentType = "image/png",
+            FileSizeBytes = 128,
+            UploadedAt = DateTime.UtcNow
+        };
+
+        DbContext.EvidenceFiles.Add(evidence);
+        await DbContext.SaveChangesAsync();
+        DbContext.ChangeTracker.Clear();
+
+        AuthenticateAs(TestAuthHelper.GenerateJwtToken(
+            fixture.AuditorId.ToString(),
+            "assigned-auditor@test.com",
+            "AuditorInternal"));
+
+        var notes = changeNotes
+            ? "Updated notes"
+            : "Original answer";
+
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            using var response = await Client.PostAsJsonAsync(
+                "/api/audit-responses/batch",
+                new
+                {
+                    sessionId = fixture.SessionId,
+                    responses = new[]
+                    {
+                        new
+                        {
+                            checklistItemId = fixture.ItemId,
+                            isPassed = false,
+                            notes
+                        }
+                    }
+                });
+
+            var body = await response.Content.ReadAsStringAsync();
+
+            Assert.True(
+                response.StatusCode == HttpStatusCode.OK,
+                body);
+
+            using var json = JsonDocument.Parse(body);
+
+            Assert.Equal(1,
+                json.RootElement.GetProperty("total").GetInt32());
+
+            Assert.Equal("Jawaban berhasil disimpan",
+                json.RootElement.GetProperty("message").GetString());
+
+            var saved = await DbContext.AuditResponses
+                .AsNoTracking()
+                .SingleAsync(x => x.SessionId == fixture.SessionId);
+
+            Assert.Equal(fixture.OldResponseId, saved.Id);
+            Assert.Equal(ResponseAnswer.NotConform, saved.Answer);
+            Assert.Equal(notes, saved.Notes);
+
+            var savedEvidence = await DbContext.EvidenceFiles
+                .AsNoTracking()
+                .SingleAsync(x => x.AuditResponseId == saved.Id);
+
+            Assert.Equal(evidence.Id, savedEvidence.Id);
+            Assert.Equal(evidence.StoragePath, savedEvidence.StoragePath);
+            Assert.Equal(evidence.FileName, savedEvidence.FileName);
+            Assert.Equal(evidence.FileSizeBytes, savedEvidence.FileSizeBytes);
+        }
+    }
+
+    [Fact]
+    public async Task Batch_ChangedAnswer_ReplacesPreviousResponse()
+    {
+        var fixture = await SeedAudit();
+
+        var evidence = new EvidenceFile
+        {
+            Id = Guid.NewGuid(),
+            AuditResponseId = fixture.OldResponseId,
+            FileName = "old-evidence.png",
+            StoragePath = "uploads/old-evidence.png",
+            ContentType = "image/png",
+            FileSizeBytes = 128,
+            UploadedAt = DateTime.UtcNow
+        };
+
+        DbContext.EvidenceFiles.Add(evidence);
+        await DbContext.SaveChangesAsync();
+        DbContext.ChangeTracker.Clear();
+
+        AuthenticateAs(TestAuthHelper.GenerateJwtToken(
+            fixture.AuditorId.ToString(),
+            "assigned-auditor@test.com",
+            "AuditorInternal"));
+
+        using var response = await Client.PostAsJsonAsync(
+            "/api/audit-responses/batch",
+            Payload(fixture.SessionId, fixture.ItemId));
+
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.True(
+            response.StatusCode == HttpStatusCode.OK,
+            body);
+
+        var saved = await DbContext.AuditResponses
+            .AsNoTracking()
+            .SingleAsync(x => x.SessionId == fixture.SessionId);
+
+        Assert.NotEqual(fixture.OldResponseId, saved.Id);
+        Assert.Equal(ResponseAnswer.Conform, saved.Answer);
+        Assert.Equal("Updated answer", saved.Notes);
+
+        Assert.False(await DbContext.EvidenceFiles
+            .AnyAsync(x => x.Id == evidence.Id));
+
+        Assert.False(await DbContext.AuditResponses
+            .AnyAsync(x => x.Id == fixture.OldResponseId));
+    }
+
     [Fact]
     public async Task Progress_AssignedAuditor_StillWorks()
     {

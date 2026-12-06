@@ -194,6 +194,20 @@ public class FindingController(AppDbContext db) : ControllerBase
             reporterId = userId;
             reporterName = reporter?.FullName ?? reporterName;
         }
+        else if (req.SessionId.HasValue &&
+                 !reporterId.HasValue &&
+                 string.IsNullOrWhiteSpace(reporterName))
+        {
+            if (!Guid.TryParse(User.FindFirst(ClaimTypes.NameIdentifier)?.Value, out var userId))
+                return Unauthorized();
+
+            var reporter = await db.Users.FindAsync(userId);
+            if (reporter is null)
+                return Unauthorized();
+
+            reporterId = reporter.Id;
+            reporterName = reporter.FullName;
+        }
         else if (reporterId.HasValue && string.IsNullOrEmpty(reporterName))
         {
             var reporter = await db.Users.FindAsync(reporterId.Value);
