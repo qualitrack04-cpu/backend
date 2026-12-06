@@ -28,7 +28,9 @@ public class AuditResponseController : ControllerBase
     [Authorize(Roles = "Admin,QualityManager,AuditorInternal")]
     public async Task<IActionResult> SaveBatch([FromBody] BatchAuditResponseDto dto)
     {
-        var session = await _db.AuditSessions.FindAsync(dto.SessionId);
+        var session = await _db.AuditSessions
+            .Include(s => s.Schedule)
+            .FirstOrDefaultAsync(s => s.Id == dto.SessionId);
         if (session is null)
             return NotFound(new { message = $"Session {dto.SessionId} tidak ditemukan" });
 
