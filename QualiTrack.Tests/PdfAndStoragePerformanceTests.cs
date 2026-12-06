@@ -86,6 +86,67 @@ public class PdfAndStoragePerformanceTests(ITestOutputHelper output)
         finally { Directory.Delete(root, recursive: true); }
     }
 
+    [Fact]
+    public async Task PdfCache_ReusesUnchangedReport_AndInvalidatesChangedContent()
+    {
+        var root = NewRoot();
+        try
+        {
+            QuestPDF.Settings.License = LicenseType.Community;
+            var env = new BenchmarkEnvironment(root);
+            var storage = new LocalStorageService(env);
+            var service = new PdfReportService(
+                storage, env, null!,
+                NullLogger<PdfReportService>.Instance);
+
+            var session = ReportFixture();
+            session.Id = Guid.NewGuid();
+
+            var first = await service.GetOrGeneratePdfMetadata(
+                session.Id, session);
+
+            var folder = Path.Combine(root, "private-reports");
+            var pdfPath = Directory.GetFiles(folder, "*.pdf").Single();
+            var fingerprintPath = pdfPath + ".sha256";
+
+            var fingerprint = await File.ReadAllTextAsync(fingerprintPath);
+            var originalBytes = await File.ReadAllBytesAsync(pdfPath);
+
+            var marker = DateTime.UtcNow.AddDays(-1);
+            File.SetLastWriteTimeUtc(pdfPath, marker);
+            var originalTime = File.GetLastWriteTimeUtc(pdfPath);
+
+            var second = await service.GetOrGeneratePdfMetadata(
+                session.Id, session);
+
+            Assert.Equal(first.PageCount, second.PageCount);
+            Assert.Equal(first.FileSizeBytes, second.FileSizeBytes);
+            Assert.Equal(originalTime, File.GetLastWriteTimeUtc(pdfPath));
+            var cachedBytes = await File.ReadAllBytesAsync(pdfPath);
+            Assert.True(originalBytes.SequenceEqual(cachedBytes));
+
+            session.Findings.Single().Capa!.CorrectiveAction =
+                "Updated corrective action after report generation";
+
+            var updated = await service.GetOrGeneratePdfMetadata(
+                session.Id, session);
+
+            Assert.True(updated.PageCount > 0);
+            Assert.NotEqual(
+                fingerprint,
+                await File.ReadAllTextAsync(fingerprintPath));
+
+            var updatedBytes = await File.ReadAllBytesAsync(pdfPath);
+            Assert.False(originalBytes.SequenceEqual(updatedBytes));
+
+            Assert.True(File.GetLastWriteTimeUtc(pdfPath) > originalTime);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     private static AuditSession ReportFixture()
     {
         var plan = new AuditPlan { Id = Guid.Parse("11111111-1111-1111-1111-111111111111"), Standard = "ISO 9001", Title = "Fixture" };

@@ -44,23 +44,53 @@ public class AuditResponseController : ControllerBase
         if (session.Status == AuditSessionStatus.Completed)
             return BadRequest(new { message = "Session sudah selesai, jawaban tidak bisa diubah" });
 
-        // Idempotent — hapus jawaban lama lalu simpan baru
+        // Preserve response identity and evidence for unchanged answers.
         var existing = await _db.AuditResponses
             .Where(r => r.SessionId == dto.SessionId)
             .ToListAsync();
-        if (existing.Any())
-            _db.AuditResponses.RemoveRange(existing);
 
-        var responses = dto.Responses.Select(r => new AuditResponse
+        var available = existing
+            .GroupBy(r => (r.ChecklistItemId, r.Answer))
+            .ToDictionary(
+                g => g.Key,
+                g => new Queue<AuditResponse>(g.OrderBy(r => r.Id)));
+
+        var responses = new List<AuditResponse>();
+        var retained = new HashSet<Guid>();
+
+        foreach (var item in dto.Responses)
         {
-            Id = Guid.NewGuid(),
-            SessionId = dto.SessionId,
-            ChecklistItemId = r.ChecklistItemId,
-            Answer = r.IsPassed ? ResponseAnswer.Conform : ResponseAnswer.NotConform,
-            Notes = r.Notes
-        }).ToList();
+            var answer = item.IsPassed
+                ? ResponseAnswer.Conform
+                : ResponseAnswer.NotConform;
 
-        _db.AuditResponses.AddRange(responses);
+            if (available.TryGetValue(
+                    (item.ChecklistItemId, answer), out var matches)
+                && matches.Count > 0)
+            {
+                var response = matches.Dequeue();
+                response.Notes = item.Notes;
+                retained.Add(response.Id);
+                responses.Add(response);
+            }
+            else
+            {
+                var response = new AuditResponse
+                {
+                    Id = Guid.NewGuid(),
+                    SessionId = dto.SessionId,
+                    ChecklistItemId = item.ChecklistItemId,
+                    Answer = answer,
+                    Notes = item.Notes
+                };
+
+                _db.AuditResponses.Add(response);
+                responses.Add(response);
+            }
+        }
+
+        _db.AuditResponses.RemoveRange(
+            existing.Where(r => !retained.Contains(r.Id)));
         await _db.SaveChangesAsync();
 
         return Ok(new

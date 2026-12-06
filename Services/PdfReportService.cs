@@ -6,7 +6,6 @@ using QuestPDF.Infrastructure;
 using Microsoft.Extensions.Logging;
 using QualiTrack.Constants;
 using QualiTrack.Models;
-using System.Collections.Concurrent;
 using System.Threading;
 
 namespace QualiTrack.Services;
@@ -23,7 +22,10 @@ public class PdfReportService(
     IHttpClientFactory httpClientFactory,
     ILogger<PdfReportService> logger)
 {
-    private static readonly ConcurrentDictionary<Guid, SemaphoreSlim> _pdfLocks = new();
+    private static readonly SemaphoreSlim[] _pdfLocks =
+        Enumerable.Range(0, 64)
+            .Select(_ => new SemaphoreSlim(1, 1))
+            .ToArray();
     public async Task<byte[]> GenerateAuditReport(AuditSession session)
     {
         if (session.Schedule == null)
@@ -34,7 +36,11 @@ public class PdfReportService(
 
         var schedule = session.Schedule;
         var plan = schedule.AuditPlan;
-        var responses = session.Responses?.ToList() ?? [];
+        var responses = session.Responses?
+            .OrderBy(r => r.ChecklistItem?.OrderIndex ?? int.MaxValue)
+            .ThenBy(r => r.ChecklistItemId)
+            .ThenBy(r => r.Id)
+            .ToList() ?? [];
         var findings = session.Findings?.ToList() ?? [];
 
         // Pre-download semua evidence images
@@ -77,13 +83,48 @@ public class PdfReportService(
                 page.Content().Element(content => ComposeAll(content, session, schedule, plan, responses, findings, evidenceImages));
                 page.Footer().AlignCenter().Text(x =>
                 {
-                    x.Span("QualiTrack — Halaman ");
+                    x.Span("QualiTrack - Page ");
                     x.CurrentPageNumber();
                     x.Span(" / ");
                     x.TotalPages();
                 });
             });
         }).GeneratePdf();
+    }
+
+    private string? ResolveLocalEvidencePath(string storagePath)
+    {
+        if (string.IsNullOrWhiteSpace(storagePath))
+            return null;
+
+        var key = storagePath.Replace('\\', '/').TrimStart('/');
+        var segments = key.Split('/');
+
+        if (segments.Any(part =>
+            string.IsNullOrWhiteSpace(part) ||
+            part == "." || part == ".."))
+            return null;
+
+        var root = Path.GetFullPath(
+            Path.Combine(env.ContentRootPath, "uploads"));
+
+        var relative = key.StartsWith("uploads/", StringComparison.Ordinal)
+            ? key["uploads/".Length..]
+            : key;
+
+        var candidate = Path.GetFullPath(Path.Combine(root, relative));
+
+        if (!candidate.StartsWith(
+            root + Path.DirectorySeparatorChar,
+            StringComparison.Ordinal))
+            return null;
+
+        if (File.Exists(candidate))
+            return candidate;
+
+        // Legacy storage keys may contain a prefix.
+        var legacy = Path.Combine(root, Path.GetFileName(relative));
+        return File.Exists(legacy) ? legacy : candidate;
     }
 
     private async Task<byte[]?> GetImageBytesAsync(string storagePath)
@@ -94,8 +135,9 @@ public class PdfReportService(
             if (storage is LocalStorageService)
             {
                 // LocalStorageService: baca langsung dari disl
-                var fileName = Path.GetFileName(storagePath);
-                var localPath = Path.Combine(env.ContentRootPath, "uploads", fileName);
+                var localPath = ResolveLocalEvidencePath(storagePath);
+                if (localPath is null)
+                    return null;
                 if (File.Exists(localPath))
                     return await File.ReadAllBytesAsync(localPath);
                 logger.LogWarning("Local file not found: {Path}", localPath);
@@ -105,8 +147,8 @@ public class PdfReportService(
             {
                 // S3StorageService: download via presigned URL
                 var url = storage.GetPresignedUrl(storagePath);
-                var client = httpClientFactory.CreateClient();
-                var response = await client.GetAsync(url);
+                using var client = httpClientFactory.CreateClient();
+                using var response = await client.GetAsync(url);
                 if (response.IsSuccessStatusCode)
                     return await response.Content.ReadAsByteArrayAsync();
                 
@@ -145,12 +187,53 @@ public class PdfReportService(
                     table.Cell().Padding(4).Text(value);
                 }
 
-                InfoRow("Audit ID", $"{plan.Id.ToString()[..8].ToUpper()}");
+                InfoRow("Audit ID", session.Id.ToString()[..8].ToUpper());
+                InfoRow("Audit Plan ID", plan.Id.ToString()[..8].ToUpper());
                 InfoRow("Department", schedule.Department);
-                InfoRow("AuditorInternal", schedule.AuditorName);
+                InfoRow("Audit Title", plan.Title);
+                InfoRow("Auditor", schedule.Auditor?.FullName ?? schedule.AuditorName);
                 InfoRow("Audit Date", QualiTrack.Helpers.DateHelper.FormatDate(schedule.ScheduledDate));
                 InfoRow("Standard", plan.Standard);
                 InfoRow("Audit Status", session.Status.ToString());
+                InfoRow("Priority", plan.Priority.ToString());
+                InfoRow("Started At", QualiTrack.Helpers.DateHelper.FormatDateTime(session.StartedAt) ?? "-");
+                InfoRow("Completed At", QualiTrack.Helpers.DateHelper.FormatDateTime(session.CompletedAt) ?? "-");
+            });
+
+            // AUDIT RESULT OVERVIEW
+            col.Item().PaddingTop(12).Column(summary =>
+            {
+                summary.Item().Background("#f0f4f8").Padding(8)
+                    .Text("Audit Result Overview").FontSize(12).Bold();
+
+                summary.Item().Padding(8).Table(table =>
+                {
+                    table.ColumnsDefinition(c =>
+                    {
+                        c.RelativeColumn();
+                        c.RelativeColumn();
+                        c.RelativeColumn();
+                        c.RelativeColumn();
+                    });
+
+                    void Metric(string label, int value)
+                    {
+                        table.Cell().Padding(4).Column(metric =>
+                        {
+                            metric.Item().Text(value.ToString())
+                                .FontSize(18).Bold().FontColor("#1a3a5c");
+                            metric.Item().Text(label).FontSize(9);
+                        });
+                    }
+
+                    Metric("Responses", responses.Count);
+                    Metric("Pass", responses.Count(r => r.Answer == ResponseAnswer.Conform));
+                    Metric("Fail", responses.Count(r => r.Answer == ResponseAnswer.NotConform));
+                    Metric("Findings", findings.Count);
+                });
+
+                summary.Item().Padding(4).Text(
+                    $"N/A responses: {responses.Count(r => r.Answer == ResponseAnswer.NotApplicable)}");
             });
 
             //AUDIT SUMMARY
@@ -180,6 +263,7 @@ public class PdfReportService(
                     {
                         table.ColumnsDefinition(c =>
                         {
+                            c.RelativeColumn(1);  // Clause
                             c.RelativeColumn(3);  // Checklist
                             c.RelativeColumn(1);  // Result
                         });
@@ -192,6 +276,7 @@ public class PdfReportService(
                             static TextStyle HText() =>
                                 TextStyle.Default.FontColor("#ffffff").FontSize(9).Bold();
 
+                            h.Cell().Element(HCell).Text("Clause").Style(HText());
                             h.Cell().Element(HCell).Text("Checklist").Style(HText());
                             h.Cell().Element(HCell).Text("Result").Style(HText());
                         });
@@ -207,7 +292,14 @@ public class PdfReportService(
 
                             IContainer DCell(IContainer c) => c.Background(bg).Padding(5);
 
-                            table.Cell().Element(DCell).Text(r.ChecklistItem?.Question ?? "-");
+                            table.Cell().Element(DCell).Text(r.ChecklistItem?.ClauseRef ?? "-");
+                            table.Cell().Element(DCell).Column(item =>
+                            {
+                                item.Item().Text(r.ChecklistItem?.Question ?? "-");
+                                if (!string.IsNullOrWhiteSpace(r.Notes))
+                                    item.Item().PaddingTop(3).Text($"Notes: {r.Notes}")
+                                        .FontSize(9).FontColor("#555555");
+                            });
                             table.Cell().Element(DCell).Text(resultText).FontColor(resultColor).Bold();
                         }
                     });
@@ -216,12 +308,11 @@ public class PdfReportService(
 
             //EVIDENCE DOCUMENTATION
             var passResponses = responses.Where(r => r.Answer == ResponseAnswer.Conform && r.Evidences != null && r.Evidences.Any()).ToList();
-            var failFindings = findings.Where(f =>
-                f.Category != null && (
-                    f.Category.Name == DefaultCategories.Major || 
-                    f.Category.Name == DefaultCategories.Minor ||
-                    f.Category.Name == DefaultCategories.Observation
-                )).ToList();
+            var failFindings = findings
+                .OrderBy(f => f.Category?.Severity ?? int.MaxValue)
+                .ThenBy(f => f.FoundAt)
+                .ThenBy(f => f.Id)
+                .ToList();
 
             if (passResponses.Any() || failFindings.Any())
             {
@@ -233,19 +324,25 @@ public class PdfReportService(
                     // PASS — foto saja
                     if (passResponses.Any())
                     {
-                        s.Item().PaddingTop(8).Text("✓ Conforming Evidence").FontSize(10).Bold().FontColor("#2e7d32");
+                        s.Item().PaddingTop(8).Text("Conforming Evidence").FontSize(10).Bold().FontColor("#2e7d32");
                         foreach (var r in passResponses)
                         {
                             s.Item().PaddingTop(6).Column(rc =>
                             {
                                 rc.Item().Text(r.ChecklistItem?.Question ?? "-").FontSize(9).FontColor("#555555");
-                                foreach (var ev in r.Evidences!)
+                                foreach (var ev in r.Evidences!
+                                    .OrderBy(e => e.UploadedAt)
+                                    .ThenBy(e => e.Id))
                                 {
                                     evidenceImages.TryGetValue(ev.StoragePath, out var imgBytes);
-                                    if(imgBytes != null)
-                                        rc.Item().PaddingTop(4).Height(180).Image(imgBytes).FitArea();
-                                    else
-                                        rc.Item().Text($"📎 {ev.FileName}").FontSize(9).FontColor("#1565c0");
+                                    rc.Item().PaddingTop(4).ShowEntire().Column(evidence =>
+                                    {
+                                        evidence.Item().Text(ev.FileName).FontSize(9);
+                                        if (imgBytes != null)
+                                            evidence.Item().PaddingTop(4).Height(180).Image(imgBytes).FitArea();
+                                        else
+                                            evidence.Item().Text("Evidence image unavailable").FontSize(9).Italic();
+                                    });
                                 }
                             });
                         }
@@ -254,30 +351,52 @@ public class PdfReportService(
                     // FAIL — foto + category + note (dari finding description)
                     if (failFindings.Any())
                     {
-                        s.Item().PaddingTop(12).Text("✗ Non-Conforming Findings").FontSize(10).Bold().FontColor("#c62828");
+                        s.Item().PaddingTop(12).Text("Audit Findings").FontSize(10).Bold().FontColor("#c62828");
                         foreach (var f in failFindings)
                         {
                             s.Item().PaddingTop(8).Column(fc =>
                             {
                                 fc.Item().Text(f.Title).FontSize(11).Bold().FontColor("#c62828");
                                 fc.Item().Text($"Category: {f.Category?.Name ?? "Unknown"}").FontSize(9).FontColor("#555555");
-                                fc.Item().PaddingTop(2).Text($"Note: {f.Description}").FontSize(9);
+                                fc.Item().Text($"Reporter: {(string.IsNullOrWhiteSpace(f.ReporterName) ? "-" : f.ReporterName)}").FontSize(9);
+                                fc.Item().Text($"Department: {f.Department}").FontSize(9);
+                                fc.Item().Text($"Clause Reference: {f.ClauseRef}").FontSize(9);
+                                fc.Item().Text($"Status: {f.Status}").FontSize(9);
+                                fc.Item().Text($"Found At: {QualiTrack.Helpers.DateHelper.FormatDate(f.FoundAt)}").FontSize(9);
+                                fc.Item().PaddingTop(2).Text($"Description: {f.Description}").FontSize(9);
 
-                                var findingEvidences = f.Evidences?.ToList() ?? [];
+                                if (f.Capa is { } capa)
+                                {
+                                    fc.Item().PaddingTop(6).Background("#f0f4f8").Padding(6).Column(c =>
+                                    {
+                                        c.Item().Text("Corrective and Preventive Action").Bold();
+                                        c.Item().Text($"Root Cause: {capa.RootCause}");
+                                        c.Item().Text($"Corrective Action: {capa.CorrectiveAction}");
+                                        c.Item().Text($"Preventive Action: {capa.PreventiveAction ?? "-"}");
+                                        c.Item().Text($"PIC: {capa.Pic?.FullName ?? "-"}");
+                                        c.Item().Text($"Deadline: {QualiTrack.Helpers.DateHelper.FormatDate(capa.Deadline)}");
+                                        c.Item().Text($"Status: {capa.Status?.Name ?? "-"}");
+                                    });
+                                }
+
+                                var findingEvidences = f.Evidences?
+                                    .OrderBy(e => e.UploadedAt)
+                                    .ThenBy(e => e.Id)
+                                    .ToList() ?? [];
                                 if (findingEvidences.Any())
                                 {
                                     fc.Item().PaddingTop(4).Text("Evidence:").FontSize(9).SemiBold();
                                     foreach(var ev in findingEvidences)
                                     {
                                         evidenceImages.TryGetValue(ev.StoragePath, out var imageBytes);
-                                        if(imageBytes != null)
+                                        fc.Item().PaddingTop(4).ShowEntire().Column(evidence =>
                                         {
-                                            fc.Item().PaddingTop(4).Height(180).Image(imageBytes).FitArea();
-                                        }
-                                        else
-                                        {
-                                            fc.Item().Text($"📎 {ev.FileName}").FontSize(9).FontColor("#1565c0");
-                                        }
+                                            evidence.Item().Text(ev.FileName).FontSize(9);
+                                            if (imageBytes != null)
+                                                evidence.Item().PaddingTop(4).Height(180).Image(imageBytes).FitArea();
+                                            else
+                                                evidence.Item().Text("Evidence image unavailable").FontSize(9).Italic();
+                                        });
                                     }
                                 }
                             });
@@ -310,28 +429,167 @@ public class PdfReportService(
         });
     }
 
+    private const int ReportLayoutVersion = 3;
+
+    private object EvidenceFingerprint(EvidenceFile evidence)
+    {
+        var path = storage is LocalStorageService
+            ? ResolveLocalEvidencePath(evidence.StoragePath)
+            : null;
+
+        var file = path is not null ? new FileInfo(path) : null;
+
+        return new
+        {
+            evidence.Id,
+            evidence.FileName,
+            evidence.StoragePath,
+            evidence.ContentType,
+            evidence.FileSizeBytes,
+            evidence.UploadedAt,
+            LocalExists = file?.Exists,
+            LocalLength = file?.Exists == true ? file.Length : (long?)null,
+            LocalModified = file?.Exists == true
+                ? file.LastWriteTimeUtc
+                : (DateTime?)null
+        };
+    }
+
+    private string ComputeReportFingerprint(AuditSession session)
+    {
+        var schedule = session.Schedule;
+        var plan = schedule.AuditPlan;
+
+        var snapshot = new
+        {
+            Version = ReportLayoutVersion,
+            session.Id,
+            session.Status,
+            session.StartedAt,
+            session.CompletedAt,
+            Summary = session.Summary?.Content,
+            Schedule = new
+            {
+                schedule.Department,
+                schedule.ScheduledDate,
+                Auditor = schedule.Auditor?.FullName ?? schedule.AuditorName
+            },
+            Plan = new
+            {
+                plan.Id,
+                plan.Title,
+                plan.Standard,
+                plan.Priority
+            },
+            Responses = session.Responses
+                .OrderBy(r => r.Id)
+                .Select(r => new
+                {
+                    r.Id,
+                    r.ChecklistItemId,
+                    r.Answer,
+                    r.Notes,
+                    Question = r.ChecklistItem?.Question,
+                    Clause = r.ChecklistItem?.ClauseRef,
+                    Order = r.ChecklistItem?.OrderIndex,
+                    Evidence = r.Evidences
+                        .OrderBy(e => e.Id)
+                        .Select(EvidenceFingerprint)
+                        .ToArray()
+                }).ToArray(),
+            Findings = session.Findings
+                .OrderBy(f => f.Id)
+                .Select(f => new
+                {
+                    f.Id,
+                    f.Title,
+                    f.Department,
+                    f.ReporterName,
+                    f.Description,
+                    f.ClauseRef,
+                    f.FoundAt,
+                    f.Status,
+                    Category = f.Category?.Name,
+                    Severity = f.Category?.Severity,
+                    Capa = f.Capa == null ? null : new
+                    {
+                        f.Capa.Id,
+                        f.Capa.RootCause,
+                        f.Capa.CorrectiveAction,
+                        f.Capa.PreventiveAction,
+                        Pic = f.Capa.Pic?.FullName,
+                        f.Capa.Deadline,
+                        Status = f.Capa.Status?.Name
+                    },
+                    Evidence = (f.Evidences ?? [])
+                        .OrderBy(e => e.Id)
+                        .Select(EvidenceFingerprint)
+                        .ToArray()
+                }).ToArray()
+        };
+
+        var bytes = System.Text.Json.JsonSerializer
+            .SerializeToUtf8Bytes(snapshot);
+
+        return Convert.ToHexString(
+            System.Security.Cryptography.SHA256.HashData(bytes));
+    }
+
     public async Task<PdfReportMetadata> GetOrGeneratePdfMetadata(Guid sessionId, AuditSession? session = null)
     {
         var pdfPath = GetPdfFilePath(sessionId);
 
-        var lockObj = _pdfLocks.GetOrAdd(sessionId, _ => new SemaphoreSlim(1, 1));
-        var shouldRegenerate = !File.Exists(pdfPath);
+        var lockIndex = (int)((uint)sessionId.GetHashCode() % (uint)_pdfLocks.Length);
+        var lockObj = _pdfLocks[lockIndex];
 
-        // Invalidasi cache jika session.UpdateAt lebih baru dari file
-        if (!shouldRegenerate && session != null)
+        await lockObj.WaitAsync();
+        try
         {
-            var fileInfo = new FileInfo(pdfPath);
-            var sessionLastModified = session.CompletedAt ?? session.StartedAt;
-            if (fileInfo.LastWriteTimeUtc < sessionLastModified)
+            var fingerprintPath = pdfPath + ".sha256";
+            var fingerprint = session is null
+                ? null
+                : ComputeReportFingerprint(session);
+
+            var shouldRegenerate = !File.Exists(pdfPath);
+
+            if (!shouldRegenerate && fingerprint is not null)
             {
-                shouldRegenerate = true;
+                shouldRegenerate = !File.Exists(fingerprintPath)
+                    || !string.Equals(
+                        await File.ReadAllTextAsync(fingerprintPath),
+                        fingerprint,
+                        StringComparison.Ordinal);
             }
+
+            if (shouldRegenerate)
+            {
+                if (File.Exists(fingerprintPath))
+                    File.Delete(fingerprintPath);
+
+                await GenerateAndSavePdfAsync(sessionId, session, pdfPath);
+
+                if (fingerprint is not null)
+                {
+                    var temp = fingerprintPath + $".{Guid.NewGuid():N}.tmp";
+                    try
+                    {
+                        await File.WriteAllTextAsync(temp, fingerprint);
+                        File.Move(temp, fingerprintPath, overwrite: true);
+                    }
+                    finally
+                    {
+                        if (File.Exists(temp))
+                            File.Delete(temp);
+                    }
+                }
+            }
+
+            return await ExtractPdfMetadataAsync(pdfPath);
         }
-
-        if (shouldRegenerate)
-            await GenerateAndSavePdfAsync(sessionId, session, pdfPath);
-
-        return await ExtractPdfMetadataAsync(pdfPath);
+        finally
+        {
+            lockObj.Release();
+        }
     }
 
     private string GetPdfFilePath(Guid sessionId)
@@ -355,11 +613,17 @@ public class PdfReportService(
             var pdfBytes = await GenerateAuditReport(session);
 
             // Write ke temp file dulu, baru rename (atomic operation)
-            var tempPath = $"{pdfPath}.tmp";
-            await File.WriteAllBytesAsync(tempPath, pdfBytes);
-
-            // File.Move atomic di most filesystems
-            File.Move(tempPath, pdfPath, overwrite: true);
+            var tempPath = $"{pdfPath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                await File.WriteAllBytesAsync(tempPath, pdfBytes);
+                File.Move(tempPath, pdfPath, overwrite: true);
+            }
+            finally
+            {
+                if (File.Exists(tempPath))
+                    File.Delete(tempPath);
+            }
             logger.LogInformation("PDF generated succesfully for session {SessionId} at {Path}", sessionId, pdfPath);
         }
         catch (Exception ex)
